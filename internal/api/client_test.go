@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -396,3 +397,54 @@ func response(statusCode int) *http.Response {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestTokenTransport_KeepsOriginal401BodyWhenRefreshFails(t *testing.T) {
+	const errBody = `{"error":"invalid_token","message":"token expired"}`
+	transport := &TokenTransport{
+		Token: "stale-token",
+		Refresh: func(context.Context, string) (string, error) {
+			return "", io.ErrUnexpectedEOF
+		},
+		Base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Body:       &closeTrackingBody{Reader: strings.NewReader(errBody)},
+				Header:     http.Header{},
+				Request:    req,
+			}, nil
+		}),
+	}
+	client := &http.Client{Transport: transport}
+
+	req, _ := http.NewRequestWithContext(context.Background(), "GET", "https://star.example.com/api/v1/x", http.NoBody)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading 401 body: %v", err)
+	}
+	if string(body) != errBody {
+		t.Fatalf("body = %q, want %q", body, errBody)
+	}
+}
+
+// closeTrackingBody mimics net/http: reads fail once the body is closed.
+type closeTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closeTrackingBody) Read(p []byte) (int, error) {
+	if b.closed {
+		return 0, errors.New("http: read on closed response body")
+	}
+	return b.Reader.Read(p)
+}
+
+func (b *closeTrackingBody) Close() error { b.closed = true; return nil }
