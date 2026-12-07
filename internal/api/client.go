@@ -50,14 +50,17 @@ func (t *TokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// Auto-refresh on 401
 	if resp.StatusCode == 401 && t.Refresh != nil {
-		resp.Body.Close()
 		debug.Log("token expired, refreshing...")
 
 		newToken, refreshErr := t.Refresh(req.Context(), t.Token)
 		if refreshErr != nil {
 			debug.Log("token refresh failed: %v", refreshErr)
-			return resp, nil // return original 401
+			// Return the original 401 with its body still readable, so callers
+			// report the real HTTP error instead of "read on closed response body".
+			return resp, nil
 		}
+		// Only discard the 401 once we are about to retry.
+		resp.Body.Close()
 		t.Token = newToken
 		debug.Log("token refreshed")
 
